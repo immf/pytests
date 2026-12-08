@@ -1,0 +1,294 @@
+================================================================================
+PyCraft - Notas detalhadas para portar ao outro ambiente
+================================================================================
+
+Este arquivo detalha separadamente duas evolucoes implementadas aqui para
+facilitar levar ao outro ambiente (manualmente ou passando este arquivo para um
+agente aplicar la):
+
+  1) Encaixe do painel de Chat e barra do notebook na UI
+  2) Progresso continuo no Chat interno (etapas ao vivo, raciocinio retratil,
+     streaming de ferramentas, SSE no GitHub Models e inicio nao-bloqueante)
+
+
+================================================================================
+PARTE 1 - ENCAIXE DO PAINEL DE CHAT E BARRA DO NOTEBOOK NA UI
+================================================================================
+
+Problema observado
+------------------
+Quando o painel "CHAT INTERNO" era aberto ou arrastado para ficar mais largo:
+- A barra superior do notebook (.doc-toolbar) tinha todos os botoes com
+  flex: none e o chip do kernel com min-width: 120px; como a soma passava da
+  largura de #main, o chip "Python - ..." era cortado no meio na divisoria do
+  chat.
+- Os cabecalhos de #sidebar e #view-chat (35px) nao tinham border-bottom,
+  desalinhando visualmente o topo do "CHAT INTERNO" em relacao a barra de abas
+  (.tabs) do editor.
+- #app e #main nao tinham overflow: hidden e .chat nao tinha min-width: 0,
+  permitindo desalinhamento/estouro horizontal em janelas menores.
+
+Arquivos alterados
+------------------
+1) src/web/notebook.js  (funcao buildToolbar)
+2) src/web/style.css
+
+Alteracoes exatas
+-----------------
+
+[1.1] src/web/notebook.js - Envolver o texto dos botoes da toolbar em .tb-lbl
+No helper `b` dentro de `buildToolbar()`:
+  ANTES:
+    return el('button', { title, onclick: fn, class: cls }, ic ? icon(ic) : null, text);
+  DEPOIS:
+    return el('button', { title, onclick: fn, class: cls },
+      ic ? icon(ic) : null,
+      text ? el('span', { class: 'tb-lbl' }, text) : null);
+
+[1.2] src/web/style.css - Contencao de layout, divisoria e toolbar responsiva
+1. Em `#app`:
+   #app { position: absolute; inset: 30px 0 22px 0; display: flex; overflow: hidden; }
+
+2. Em `.chat`:
+   .chat { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+
+3. Nos cabecalhos das barras laterais (`#sidebar` e `#view-chat`):
+   :is(#sidebar, #view-chat) header, .panel-tabs {
+     height: 35px; flex: none; display: flex; align-items: center;
+     justify-content: space-between; padding: 0 8px 0 16px;
+     font-size: 11px; letter-spacing: .04em; color: var(--fg2);
+   }
+   :is(#sidebar, #view-chat) header { border-bottom: 1px solid var(--border2); }
+   :is(#sidebar, #view-chat) header .actions { display: flex; gap: 2px; flex: none; }
+
+4. Em `#main`:
+   #main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+5. Em `.doc-toolbar` e `.kernel-chip` (container query para retrair textos quando
+   #main fica estreito ao abrir/arrastar o chat):
+   .doc-toolbar {
+     height: 32px; flex: none; display: flex; align-items: center; gap: 2px;
+     padding: 0 8px; border-bottom: 1px solid var(--border2); background: var(--bg);
+     overflow: hidden; container-type: inline-size;
+   }
+   .doc-toolbar button {
+     padding: 3px 8px; border-radius: 4px; color: var(--fg); white-space: nowrap;
+     display: flex; align-items: center; gap: 4px; flex: none;
+   }
+   .doc-toolbar .kernel-chip { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+   @container (max-width: 860px) {
+     .doc-toolbar { gap: 1px; padding: 0 6px; }
+     .doc-toolbar button { padding: 3px 6px; }
+     .doc-toolbar button .tb-lbl { display: none; }
+     .doc-toolbar button img.ico { margin-right: 0; }
+   }
+
+Resultado
+---------
+- Com espaco amplo (>= 860px em #main): botoes mostram icone + texto completo.
+- Ao abrir ou alargar o chat (< 860px em #main): botoes retraem para icones
+  limpos (preservando os tooltips `title`) e o `.kernel-chip` encolhe com
+  reticencias (`text-overflow: ellipsis`) sem nunca ser fatiado na borda.
+- O cabecalho "CHAT INTERNO" fica alinhado em altura e borda inferior com `.tabs`.
+
+
+================================================================================
+PARTE 2 - PROGRESSO CONTINUO NO CHAT INTERNO (RACIOCINIO, ETAPAS E STREAMING)
+================================================================================
+
+Problema observado
+------------------
+Ao enviar uma pergunta no chat interno, era comum ficar 10s+ sem nada aparecer
+na bolha do assistente:
+- Claude Code ja enviava `thinking_delta` e `content_block_start (tool_use)` +
+  `input_json_delta` via `--include-partial-messages`, mas `onClaudeEvent()`
+  ignorava tudo exceto `text_delta`.
+- Codex (`RunCodexChat`) descartava itens de `reasoning` e eventos intermediarios.
+- Copilot CLI nao encaminhava `assistant.reasoning_delta` / `assistant.message_delta`.
+- GitHub Models (`pycraft_github_models.py` + `RunGitHubModelsChat`) usava HTTP
+  bloqueante sem `"stream": True` e `CaptureOutput` (impedindo streaming e
+  atrasando o botao Parar).
+- `GetClaudeCaps(exe)` rodava sincronamente na thread de UI no primeiro envio,
+  congelando a interface por alguns segundos antes do chat iniciar.
+
+Arquivos alterados
+------------------
+1) src/web/style.css
+2) src/web/chat.js
+3) src/main.cpp
+4) src/py/pycraft_github_models.py
+
+--------------------------------------------------------------------------------
+[2.1] Estilos novos em src/web/style.css
+--------------------------------------------------------------------------------
+Adicionar logo apos `.tool pre:empty { display: none; }`:
+
+  .chat-thinking {
+    border: 1px solid var(--border2); border-left: 2px solid var(--agent);
+    border-radius: 5px; background: var(--bg); font-size: 12px;
+  }
+  .chat-thinking summary {
+    list-style: none; cursor: pointer; padding: 4px 8px; display: flex;
+    align-items: center; gap: 6px; color: var(--fg2); user-select: none;
+  }
+  .chat-thinking summary::-webkit-details-marker { display: none; }
+  .chat-thinking summary::before {
+    content: '▸'; font-size: 10px; color: var(--fg3); transition: transform .12s;
+  }
+  .chat-thinking[open] summary::before { transform: rotate(90deg); }
+  .chat-thinking .think-dot { color: var(--agent); animation: pulse 1s infinite; }
+  .chat-thinking.done .think-dot { color: var(--ok); animation: none; }
+  .chat-thinking-body {
+    margin: 0; padding: 6px 9px; font: 11.5px/16px var(--ui); color: var(--fg2);
+    white-space: pre-wrap; word-break: break-word; max-height: 180px;
+    overflow: auto; border-top: 1px solid var(--border2);
+  }
+  .chat-thinking-body:empty { display: none; }
+  .chat-live-stage {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px;
+    color: var(--fg2); padding: 2px 2px;
+  }
+  .chat-live-stage .stage-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--agent);
+    animation: pulse 1s infinite; flex: none;
+  }
+  .chat-live-stage .stage-time { color: var(--fg3); font-variant-numeric: tabular-nums; }
+
+--------------------------------------------------------------------------------
+[2.2] UI ao vivo em src/web/chat.js
+--------------------------------------------------------------------------------
+1. Indicador de etapa vivo dentro da bolha (`.chat-live-stage`):
+   - Criado imediatamente em `send()` (< 10ms) com:
+     "Coletando contexto do notebook..." (se `withContext` marcado) ou
+     "Iniciando <motor>..." + cronometro atualizado a cada 500ms.
+   - Apos `contextPrompt()`, atualiza via `setPhase('Enviando para <motor>...')`.
+   - Helper `appendToBubble(node)` sempre insere novos elementos (thinking,
+     ferramentas, segmentos de texto, erros) ANTES de `run.stage`, mantendo a
+     linha de progresso viva sempre no rodape da bolha.
+   - Em `finish()`, `run.stage?.remove()` remove o indicador limpo.
+
+2. Card retratil de raciocinio (`<details class="chat-thinking">`):
+   - Metodos adicionados em `ChatPanel`:
+     * `startThinking()`: cria `<details class="chat-thinking" open>` com
+       summary `● Raciocinando...` e `<pre class="chat-thinking-body">`. Registra
+       `card.userToggled = true` se a pessoa clicar no summary manualmente.
+     * `appendThinking(chunk)` / `setThinking(text, completed)`: atualiza o
+       texto do raciocinio via `requestAnimationFrame` com auto-scroll interno.
+     * `finishThinking()`: marca `.done` (`✓`), atualiza o titulo para
+       `Raciocinio (<duracao>)`, recolhe automaticamente (`details.open = false`)
+       se o usuario nao tiver alternado manualmente, ou remove o card se ficou vazio.
+   - O timer de 500ms tambem atualiza `Raciocinando... <Xs>` enquanto aberto.
+
+3. Streaming de chamadas de ferramenta (`tool_use`):
+   - `run.blocks = new Map()` mapeia `event.index` -> bloco em streaming.
+   - `startToolStream(id, name)`: cria o card `.tool` imediatamente no
+     `content_block_start` de `tool_use` ("⚙ preparando Bash..." / "📄 preparando
+     leitura...") e chama `setPhase('Preparando ' + name + '...')`.
+   - `updateToolStream(id, name, partialJson)`: no `input_json_delta`, mostra o
+     JSON parcial no `<pre class="tool-body">` e atualiza o stage com a contagem
+     de caracteres (`Preparando Bash (420 chars)...`).
+   - `addTool(id, name, input)`: quando chega a mensagem `assistant` final com
+     `tool_use`, se `run.tools.has(id)` ja existir (vindo do streaming), atualiza
+     titulo e corpo no MESMO card sem duplicar.
+
+4. Eventos tratados nos handlers:
+   - `onClaudeEvent`:
+     * `progress` -> `chat.setPhase(message.text)`
+     * `system (init)` -> `chat.setPhase('Conectado - analisando pedido...')`
+     * `stream_event`:
+       - `message_start` -> `chat.setPhase('Processando...')`
+       - `content_block_start`: `thinking` -> `startThinking()`, `text` ->
+         `finishThinking() + setPhase('Respondendo...') + liveSegment()`,
+         `tool_use` -> `finishThinking() + startToolStream(id, name)`
+       - `content_block_delta`: `thinking_delta` -> `appendThinking()`,
+         `text_delta` -> `finishThinking() + liveSegment() + renderLive()`,
+         `input_json_delta` -> `updateToolStream()`
+       - `content_block_stop`: finaliza thinking se for o bloco `thinking`
+     * `assistant`: suporta bloco `thinking` (fallback nao-streamado), `text` e
+       `tool_use` (com `setPhase('Executando ' + name + '...')`)
+     * `user (tool_result)`: `toolResult()` + `setPhase('Analisando resultado...')`
+     * `result`: `finishThinking()` antes de finalizar.
+   - `onCodexEvent` (tambem usado por Copilot e GitHub Models):
+     * `progress` -> `chat.setPhase(event.text)`
+     * `reasoning.delta` -> `chat.appendThinking(event.delta)`
+     * `reply.preview` -> `chat.finishThinking(); chat.setPhase('Respondendo...');`
+       + atualiza `liveSegment()` ao vivo com `event.text`
+     * `item.started` / `item.updated` / `item.completed`:
+       - `item.type === 'reasoning'` -> `setThinking(item.text, completed)`
+       - `item.type === 'agent_message'` -> `finishThinking()` + render final
+       - `item.type === 'cli_call'` -> `finishThinking()`, `setPhase('Executando ...')`
+         no start e `setPhase('Analisando resultado...')` no completed.
+
+--------------------------------------------------------------------------------
+[2.3] Backend nativo em src/main.cpp
+--------------------------------------------------------------------------------
+1. `StartChat` (Claude Code nao-bloqueante):
+   - Mover `GetClaudeCaps(claudeExe)` e a montagem de `args` / `ClaudeCommand`
+     para DENTRO da `std::thread` do chat, emitindo imediatamente:
+       `ChatMessage(id, {{"type", "progress"}, {"text", "Iniciando Claude Code..."}});`
+     e, logo antes de `RunChatProcess`:
+       `ChatMessage(id, {{"type", "progress"}, {"text", "Conectando ao Claude..."}});`
+   - Assim `chat.start` retorna em < 1 ms sem congelar a UI na primeira mensagem.
+
+2. `RunCodexChat`:
+   - Emitir `progress` no inicio de cada passo (`"Iniciando Codex..."` /
+     `"Consultando Codex (passo N)..."`).
+   - No callback de leitura JSONL, alem de `agent_message`, encaminhar
+     `item.started`, `item.updated` e `item.completed` quando `item.type == "reasoning"`
+     para a UI via `ChatMessage(run.id, m)`, e emitir `progress` para outros
+     tipos de item intermediarios.
+
+3. `RunCopilotChat`:
+   - Emitir `turn.started` e `progress` a cada passo, alem de `progress` em
+     `session.start` / `session.resume`.
+   - Encaminhar `assistant.reasoning_delta` / `assistant.reasoning` como
+     `{"type": "reasoning.delta", "delta": ...}` e `assistant.message_delta`
+     passando por `ExtractStreamingJsonReply(...)` para emitir `reply.preview`
+     ao vivo (ou `progress: "Preparando chamada de ferramenta..."` se for `kind=cli`).
+
+4. `ExtractStreamingJsonReply` + `RunGitHubModelsChat`:
+   - Adicionar helper `ExtractStreamingJsonReply(raw, out, isCliCall)` que extrai
+     o valor parcial da string `"reply": "..."` enquanto o objeto JSON do modelo
+     ainda esta chegando (decodificando escapes `\n`, `\t`, `\"`, `\uXXXX`), ou
+     detecta `"kind": "cli"` para sinalizar preparacao de ferramenta; se o texto
+     nao comecar com `{`, retorna o texto direto.
+   - Em `RunGitHubModelsChat`:
+     * Passar `"stream": true` no payload para `pycraft_github_models.py`.
+     * Rodar com `python -I -u` via `RunChatProcess` (em vez de `CaptureOutput`),
+       o que habilita streaming linha a linha E faz o botao Parar interromper a
+       requisicao na hora.
+     * Ler eventos JSONL emitidos pelo script Python:
+       - `ev == "reasoning"` -> `{"type": "reasoning.delta", "delta": txt}`
+       - `ev == "delta"` -> acumula `rawStream`, chama `ExtractStreamingJsonReply`
+         e emite `reply.preview` ou `progress`
+       - `ev == "done"` -> captura a resposta final (`content`, `model`, `usage`).
+
+--------------------------------------------------------------------------------
+[2.4] Cliente SSE em src/py/pycraft_github_models.py
+--------------------------------------------------------------------------------
+- Atualizar `call_github_models(..., stream=False, on_delta=None, on_reasoning=None)`:
+  * Quando `stream=True`, envia `"stream": True` e `"stream_options": {"include_usage": True}`
+    (com fallback automatico sem `stream_options` caso algum modelo retorne HTTP 400).
+  * Header `Accept: text/event-stream, application/json`.
+  * Quando `Content-Type` contem `text/event-stream`, le linha a linha `data: ...`
+    ate `[DONE]`, chamando `on_reasoning(chunk)` para `delta.reasoning_content` /
+    `delta.reasoning` e `on_delta(chunk)` para `delta.content`, e acumulando
+    `content`, `model` e `usage` finais.
+  * Em `main()`, quando `payload.get("stream")` e verdadeiro, emite JSONL com
+    `flush=True`: `{"ev": "reasoning", "text": ...}`, `{"ev": "delta", "text": ...}`
+    e `{"ev": "done", ...}`.
+
+
+================================================================================
+VALIDACAO RECOMENDADA APOS PORTAR
+================================================================================
+1. node --check src\web\chat.js src\web\notebook.js
+2. python -m py_compile src\py\pycraft_github_models.py
+3. powershell -ExecutionPolicy Bypass -File build.ps1
+4. dist\pycraft-cli.exe selftest
+5. Teste visual:
+   - Abrir notebook + Explorador + Chat e arrastar o divisor do chat: verificar
+     toolbar retraindo labels e chip do kernel sem cortar na borda.
+   - Enviar mensagem no Chat (Claude / Codex / Copilot): verificar indicador de
+     etapa imediato dentro da bolha, card "Raciocinando..." ao vivo (recolhendo
+     ao iniciar a resposta) e card de ferramenta aparecendo durante a geracao.
